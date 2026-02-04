@@ -3,26 +3,37 @@ package cl.cris.appgasolina
 import android.Manifest
 import android.annotation.SuppressLint
 import android.content.Context
+import android.content.Intent
 import android.content.pm.PackageManager
+import android.net.Uri
 import android.os.Bundle
 import android.os.Looper
+import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
-import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.*
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
+import androidx.core.content.FileProvider
 import cl.cris.appgasolina.ui.theme.AppGasolinaTheme
 import com.google.android.gms.location.*
 import kotlinx.coroutines.launch
@@ -30,6 +41,12 @@ import java.io.File
 import java.text.SimpleDateFormat
 import java.util.*
 import kotlin.math.*
+
+/* =========================
+   CONFIGURACIÓN
+   ========================= */
+
+private const val MIN_TRIP_KM = 0.5
 
 /* =========================
    HELPERS
@@ -78,11 +95,28 @@ class MainActivity : ComponentActivity() {
 @Composable
 fun AppRoot() {
     var showSettings by remember { mutableStateOf(false) }
-
     if (showSettings) {
         SettingsScreen(onBack = { showSettings = false })
     } else {
         Dashboard(onOpenSettings = { showSettings = true })
+    }
+}
+
+/* =========================
+   UI HELPERS
+   ========================= */
+
+@Composable
+fun GlassCard(content: @Composable ColumnScope.() -> Unit) {
+    Card(
+        colors = CardDefaults.cardColors(
+            containerColor = Color.White.copy(alpha = 0.88f)
+        ),
+        elevation = CardDefaults.cardElevation(8.dp),
+        shape = MaterialTheme.shapes.extraLarge,
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Column(Modifier.padding(16.dp), content = content)
     }
 }
 
@@ -106,18 +140,38 @@ fun Dashboard(onOpenSettings: () -> Unit) {
     }
     var history by remember { mutableStateOf(prefs.getString("history", "") ?: "") }
 
-    val avgConsumption =
-        if (totalUsedLiters > 0) totalKm / totalUsedLiters else 0.0
-
-    val autonomyKm =
-        if (avgConsumption > 0) litersRemaining * avgConsumption else 0.0
-
-    /* ---------- VIAJE ---------- */
+    val avgConsumption = if (totalUsedLiters > 0) totalKm / totalUsedLiters else 0.0
+    val autonomyKm = if (avgConsumption > 0) litersRemaining * avgConsumption else 0.0
+    val tripsCount = history.lines().count { it.contains("km/L") }
 
     var tripActive by remember { mutableStateOf(false) }
     var tripKmStart by remember { mutableDoubleStateOf(0.0) }
     var tripLitersStart by remember { mutableFloatStateOf(0f) }
     var litersInput by remember { mutableStateOf("") }
+
+    val percentRaw =
+        if (tankCapacity > 0f) litersRemaining / tankCapacity else 0f
+
+    val percentAnim by animateFloatAsState(
+        targetValue = percentRaw.coerceIn(0f, 1f),
+        label = "tankPercent"
+    )
+
+    val tankColor by animateColorAsState(
+        targetValue = when {
+            percentRaw > 0.6f -> Color(0xFF4CAF50)
+            percentRaw > 0.3f -> Color(0xFFFFC107)
+            else -> Color(0xFFF44336)
+        },
+        label = "tankColor"
+    )
+
+    val tankStatus = when {
+        percentRaw > 0.8f -> "Lleno"
+        percentRaw > 0.4f -> "Normal"
+        percentRaw > 0.2f -> "Reserva"
+        else -> "Crítico"
+    }
 
     val fusedClient = remember { LocationServices.getFusedLocationProviderClient(context) }
     var lastLat by remember { mutableStateOf<Double?>(null) }
@@ -128,35 +182,21 @@ fun Dashboard(onOpenSettings: () -> Unit) {
         ActivityResultContracts.RequestPermission()
     ) { hasPerm = it }
 
-    /* ---------- LOCATION CALLBACK ---------- */
-
     val locationCallback = remember {
         object : LocationCallback() {
             override fun onLocationResult(result: LocationResult) {
                 for (loc in result.locations) {
                     if (!tripActive || loc.accuracy > 200f) continue
-
-                    if (lastLat != null && lastLng != null) {
-                        val d = distanceKm(
-                            lastLat!!,
-                            lastLng!!,
-                            loc.latitude,
-                            loc.longitude
-                        )
-
+                    if (lastLat != null && lastLng != null && avgConsumption > 0) {
+                        val d = distanceKm(lastLat!!, lastLng!!, loc.latitude, loc.longitude)
                         if (d in 0.001..2.0) {
                             totalKm += d
-
-                            if (avgConsumption > 0) {
-                                val usedLiters = d / avgConsumption
-                                litersRemaining =
-                                    (litersRemaining - usedLiters.toFloat())
-                                        .coerceAtLeast(0f)
-                                totalUsedLiters += usedLiters
-                            }
+                            val used = d / avgConsumption
+                            litersRemaining =
+                                (litersRemaining - used.toFloat()).coerceAtLeast(0f)
+                            totalUsedLiters += used
                         }
                     }
-
                     lastLat = loc.latitude
                     lastLng = loc.longitude
                 }
@@ -164,10 +204,9 @@ fun Dashboard(onOpenSettings: () -> Unit) {
         }
     }
 
-    /* ---------- PERSISTENCIA ---------- */
-
-    LaunchedEffect(litersRemaining, totalKm, totalUsedLiters, history) {
+    LaunchedEffect(litersRemaining, totalKm, totalUsedLiters, history, tankCapacity) {
         prefs.edit()
+            .putFloat("tankCapacity", tankCapacity)
             .putFloat("litersRemaining", litersRemaining)
             .putFloat("totalKm", totalKm.toFloat())
             .putFloat("totalUsedLiters", totalUsedLiters.toFloat())
@@ -175,142 +214,208 @@ fun Dashboard(onOpenSettings: () -> Unit) {
             .apply()
     }
 
-    /* ---------- DATOS GRÁFICO ---------- */
-
     val tripConsumptions = history.lines().mapNotNull {
-        Regex("""([\d.]+)\s*km/L""").find(it)?.groupValues?.get(1)?.toDoubleOrNull()
+        Regex("""([\d.,]+)\s*km/L""")
+            .find(it)?.groupValues?.get(1)
+            ?.replace(",", ".")?.toDoubleOrNull()
     }
 
-    /* ================= UI ================= */
+    Scaffold(snackbarHost = { SnackbarHost(snackbarHostState) }) { padding ->
 
-    Scaffold(
-        snackbarHost = { SnackbarHost(snackbarHostState) }
-    ) { padding ->
+        Box(Modifier.fillMaxSize()) {
 
-        Column(
-            modifier = Modifier
-                .fillMaxSize()
-                .padding(padding)
-                .verticalScroll(rememberScrollState())
-                .padding(24.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp)
-        ) {
-
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween
-            ) {
-                Column {
-                    Text("SAVA – Tanque virtual", style = MaterialTheme.typography.headlineMedium)
-                    Text(
-                        if (tripActive) "🟢 Viaje en curso"
-                        else "🔴 Viaje detenido",
-                        color = if (tripActive) Color(0xFF2E7D32) else Color.Gray
-                    )
-                }
-                TextButton(onClick = onOpenSettings) { Text("⚙ Ajustes") }
-            }
-
-            OutlinedTextField(
-                value = litersInput,
-                onValueChange = { litersInput = it },
-                label = { Text("Litros cargados") },
-                singleLine = true
+            Image(
+                painter = painterResource(R.drawable.ic_saveiro_bg),
+                contentDescription = null,
+                contentScale = ContentScale.Crop,
+                modifier = Modifier.fillMaxSize()
             )
 
-            Button(onClick = {
-                val v = litersInput.replace(",", ".").toFloatOrNull()
-                if (v != null && v > 0f) {
-                    litersRemaining =
-                        (litersRemaining + v).coerceAtMost(tankCapacity)
-                    litersInput = ""
+            Box(
+                Modifier.fillMaxSize()
+                    .background(Color.Black.copy(alpha = 0.15f))
+            )
 
-                    scope.launch {
-                        snackbarHostState.showSnackbar("⛽ Bencina cargada: ${v} L")
+            Column(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(padding)
+                    .verticalScroll(rememberScrollState())
+                    .padding(20.dp),
+                verticalArrangement = Arrangement.spacedBy(16.dp)
+            ) {
+
+                GlassCard {
+                    Row(
+                        Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column {
+                            Text("⛽ SAVA", style = MaterialTheme.typography.headlineLarge)
+                            Text(
+                                if (tripActive) "🟢 Viaje en curso" else "🔴 Viaje detenido",
+                                color = if (tripActive) Color(0xFF2E7D32) else Color.Gray
+                            )
+                        }
+                        IconButton(onClick = onOpenSettings) { Text("⚙") }
                     }
                 }
-            }) { Text("Cargar bencina") }
 
-            HorizontalDivider()
+                /* ===== ESTADO DEL TANQUE ===== */
+                GlassCard {
 
-            if (!hasPerm) {
-                Button(onClick = { permLauncher.launch(Manifest.permission.ACCESS_FINE_LOCATION) }) {
-                    Text("Permitir ubicación")
-                }
-            }
+                    Text("Estado del tanque", style = MaterialTheme.typography.titleMedium)
+                    Spacer(Modifier.height(10.dp))
 
-            if (!tripActive) {
-                Button(enabled = hasPerm, onClick = {
-                    tripActive = true
-                    tripKmStart = totalKm
-                    tripLitersStart = litersRemaining
-                    lastLat = null
-                    lastLng = null
+                    LinearProgressIndicator(
+                        progress = percentAnim,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(12.dp),
+                        color = tankColor,
+                        trackColor = Color.LightGray.copy(alpha = 0.4f)
+                    )
 
-                    val req = LocationRequest.Builder(
-                        Priority.PRIORITY_HIGH_ACCURACY, 3000L
-                    ).setMinUpdateDistanceMeters(10f).build()
+                    Spacer(Modifier.height(10.dp))
 
-                    startLocationUpdatesSafe(context, fusedClient, req, locationCallback)
-
-                    scope.launch {
-                        snackbarHostState.showSnackbar("▶️ Viaje iniciado")
+                    Row(
+                        Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Text("⛽ ${"%.1f".format(litersRemaining)} / ${tankCapacity.toInt()} L")
+                        Text(
+                            "${(percentRaw * 100).toInt()}% • $tankStatus",
+                            color = tankColor
+                        )
                     }
-                }) { Text("▶ Iniciar viaje") }
-            } else {
-                Button(
-                    colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error),
-                    onClick = {
-                        fusedClient.removeLocationUpdates(locationCallback)
 
-                        val kmTrip = totalKm - tripKmStart
-                        val usedLiters = tripLitersStart - litersRemaining
+                    Spacer(Modifier.height(6.dp))
+                    Text("📊 Consumo promedio: ${"%.2f".format(avgConsumption)} km/L")
+                    Text("📍 Km acumulados: ${"%.1f".format(totalKm)} km")
+                    Text("🛣 Autonomía estimada: ${autonomyKm.toInt()} km")
+                    Text("🧠 Base: $tripsCount viajes")
 
-                        if (kmTrip > 0) {
-                            val litersUsedForLearning =
-                                if (usedLiters > 0) usedLiters else tripLitersStart
+                    if (percentRaw <= 0.2f) {
+                        Spacer(Modifier.height(6.dp))
+                        Text(
+                            "⚠️ Nivel bajo de combustible",
+                            color = Color(0xFFD32F2F)
+                        )
+                    }
+                }
 
-                            val cons = kmTrip / litersUsedForLearning
-                            totalUsedLiters += litersUsedForLearning
-
-                            val date =
-                                SimpleDateFormat("dd/MM HH:mm", Locale.getDefault()).format(Date())
-                            history +=
-                                "\n$date • ${"%.1f".format(kmTrip)} km • ${"%.2f".format(cons)} km/L"
-
-                            scope.launch {
-                                snackbarHostState.showSnackbar(
-                                    "⏹ Viaje guardado: ${"%.1f".format(kmTrip)} km – ${"%.2f".format(cons)} km/L"
-                                )
+                GlassCard {
+                    OutlinedTextField(
+                        value = litersInput,
+                        onValueChange = { litersInput = it },
+                        label = { Text("Litros cargados") },
+                        singleLine = true,
+                        enabled = !tripActive,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    Spacer(Modifier.height(12.dp))
+                    Button(
+                        enabled = !tripActive,
+                        modifier = Modifier.fillMaxWidth(),
+                        onClick = {
+                            val v = litersInput.replace(",", ".").toFloatOrNull()
+                            if (v != null && v > 0f) {
+                                litersRemaining =
+                                    (litersRemaining + v).coerceAtMost(tankCapacity)
+                                litersInput = ""
+                                scope.launch {
+                                    snackbarHostState.showSnackbar("⛽ Bencina cargada: $v L")
+                                }
                             }
                         }
+                    ) { Text("Cargar bencina") }
+                }
 
-                        tripActive = false
+                GlassCard {
+                    if (!tripActive) {
+                        Button(
+                            enabled = hasPerm,
+                            modifier = Modifier.fillMaxWidth(),
+                            onClick = {
+                                tripActive = true
+                                tripKmStart = totalKm
+                                tripLitersStart = litersRemaining
+                                lastLat = null
+                                lastLng = null
+
+                                val req = LocationRequest.Builder(
+                                    Priority.PRIORITY_HIGH_ACCURACY, 3000L
+                                ).setMinUpdateDistanceMeters(10f).build()
+
+                                startLocationUpdatesSafe(
+                                    context,
+                                    fusedClient,
+                                    req,
+                                    locationCallback
+                                )
+
+                                scope.launch {
+                                    snackbarHostState.showSnackbar("▶️ Viaje iniciado")
+                                }
+                            }
+                        ) { Text("▶ Iniciar viaje") }
+                    } else {
+                        Button(
+                            modifier = Modifier.fillMaxWidth(),
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = MaterialTheme.colorScheme.error
+                            ),
+                            onClick = {
+                                fusedClient.removeLocationUpdates(locationCallback)
+
+                                val kmTrip = totalKm - tripKmStart
+                                val usedLiters = tripLitersStart - litersRemaining
+
+                                if (kmTrip >= MIN_TRIP_KM && usedLiters > 0) {
+                                    val cons = kmTrip / usedLiters
+                                    val date =
+                                        SimpleDateFormat(
+                                            "dd/MM HH:mm",
+                                            Locale.getDefault()
+                                        ).format(Date())
+                                    history +=
+                                        "\n$date • ${"%.1f".format(kmTrip)} km • ${"%.2f".format(cons)} km/L"
+
+                                    scope.launch {
+                                        snackbarHostState.showSnackbar("✅ Viaje guardado")
+                                    }
+                                } else {
+                                    scope.launch {
+                                        snackbarHostState.showSnackbar(
+                                            "⚠️ Viaje demasiado corto (mínimo ${MIN_TRIP_KM} km)"
+                                        )
+                                    }
+                                }
+
+                                tripActive = false
+                            }
+                        ) { Text("⏹ Finalizar viaje") }
                     }
-                ) { Text("⏹ Finalizar viaje") }
+                }
+
+                GlassCard {
+                    Text("Gráfico por viaje")
+                    ConsumptionChart(tripConsumptions)
+                }
+
+                GlassCard {
+                    Text("Historial")
+                    if (history.isBlank()) Text("Sin viajes")
+                    else history.trim().lines().takeLast(10).forEach { Text(it) }
+                }
             }
-
-            HorizontalDivider()
-
-            Text("Km totales: ${"%.2f".format(totalKm)}")
-            Text("Litros: ${"%.1f".format(litersRemaining)} / ${"%.0f".format(tankCapacity)} L")
-            Text("Consumo promedio: ${"%.2f".format(avgConsumption)} km/L")
-            Text("Autonomía: ${"%.0f".format(autonomyKm)} km")
-
-            HorizontalDivider()
-            Text("Gráfico por viaje")
-            ConsumptionChart(tripConsumptions)
-
-            HorizontalDivider()
-            Text("Historial")
-            if (history.isBlank()) Text("Sin viajes")
-            else history.trim().lines().takeLast(10).forEach { Text(it) }
         }
     }
 }
 
 /* =========================
-   GRÁFICO
+   GRÁFICO MEJORADO
    ========================= */
 
 @Composable
@@ -322,20 +427,68 @@ fun ConsumptionChart(values: List<Double>) {
 
     val max = values.maxOrNull() ?: return
     val min = values.minOrNull() ?: return
+    val avg = values.average()
     val range = (max - min).takeIf { it > 0 } ?: 1.0
 
     Canvas(
-        modifier = Modifier.fillMaxWidth().height(160.dp)
+        modifier = Modifier
+            .fillMaxWidth()
+            .height(160.dp)
     ) {
         val stepX = size.width / (values.size - 1)
+
         val points = values.mapIndexed { i, v ->
-            Offset(i * stepX, size.height - (((v - min) / range) * size.height).toFloat())
+            Offset(
+                i * stepX,
+                size.height - (((v - min) / range) * size.height).toFloat()
+            )
         }
 
-        for (i in 0 until points.size - 1) {
-            drawLine(Color(0xFF3F51B5), points[i], points[i + 1], 4f)
+        // Área sombreada
+        val areaPath = Path().apply {
+            moveTo(points.first().x, size.height)
+            points.forEach { lineTo(it.x, it.y) }
+            lineTo(points.last().x, size.height)
+            close()
         }
-        points.forEach { drawCircle(Color(0xFF3F51B5), 6f, it) }
+
+        drawPath(
+            path = areaPath,
+            brush = Brush.verticalGradient(
+                listOf(
+                    Color(0xFFE53935).copy(alpha = 0.35f),
+                    Color.Transparent
+                )
+            )
+        )
+
+        // Línea principal roja
+        for (i in 0 until points.size - 1) {
+            drawLine(
+                color = Color(0xFFE53935),
+                start = points[i],
+                end = points[i + 1],
+                strokeWidth = 4f
+            )
+        }
+
+        // Puntos
+        points.forEach {
+            drawCircle(Color.White, 6f, it)
+            drawCircle(Color(0xFFE53935), 4f, it)
+        }
+
+        // Línea promedio punteada
+        val avgY =
+            size.height - (((avg - min) / range) * size.height).toFloat()
+
+        drawLine(
+            color = Color.Gray,
+            start = Offset(0f, avgY),
+            end = Offset(size.width, avgY),
+            strokeWidth = 2f,
+            pathEffect = PathEffect.dashPathEffect(floatArrayOf(10f, 10f))
+        )
     }
 }
 
@@ -360,37 +513,104 @@ private fun startLocationUpdatesSafe(
 
 @Composable
 fun SettingsScreen(onBack: () -> Unit) {
+
     val context = LocalContext.current
     val prefs = context.getSharedPreferences("app_gasolina_prefs", Context.MODE_PRIVATE)
 
-    Column(
-        modifier = Modifier.fillMaxSize().padding(24.dp),
-        verticalArrangement = Arrangement.spacedBy(16.dp)
-    ) {
-        Text("Ajustes", style = MaterialTheme.typography.headlineMedium)
+    Box(Modifier.fillMaxSize()) {
 
-        Button(onClick = {
-            exportHistory(context, prefs.getString("history", "") ?: "")
-        }) { Text("Exportar historial (CSV)") }
+        Image(
+            painter = painterResource(R.drawable.ic_saveiro_bg),
+            contentDescription = null,
+            contentScale = ContentScale.Crop,
+            modifier = Modifier.fillMaxSize()
+        )
 
-        Button(
-            colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error),
-            onClick = {
-                prefs.edit().clear().apply()
-                onBack()
+        Box(
+            Modifier.fillMaxSize()
+                .background(Color.Black.copy(alpha = 0.15f))
+        )
+
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .verticalScroll(rememberScrollState())
+                .padding(20.dp),
+            verticalArrangement = Arrangement.spacedBy(16.dp)
+        ) {
+
+            GlassCard {
+                Text("⚙ Ajustes", style = MaterialTheme.typography.headlineLarge)
             }
-        ) { Text("Eliminar historial y km") }
 
-        TextButton(onClick = onBack) { Text("Volver") }
+            GlassCard {
+                Button(
+                    modifier = Modifier.fillMaxWidth(),
+                    onClick = {
+                        val history = prefs.getString("history", "") ?: ""
+                        val ok = exportAndShareHistory(context, history)
+
+                        Toast.makeText(
+                            context,
+                            if (ok) "📤 Historial exportado y listo para compartir"
+                            else "⚠️ No hay historial para exportar",
+                            Toast.LENGTH_SHORT
+                        ).show()
+                    }
+                ) {
+                    Text("📤 Exportar historial (CSV)")
+                }
+            }
+
+            GlassCard {
+                Button(
+                    modifier = Modifier.fillMaxWidth(),
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = MaterialTheme.colorScheme.error
+                    ),
+                    onClick = {
+                        prefs.edit().clear().apply()
+                        onBack()
+                    }
+                ) {
+                    Text("🗑 Eliminar historial y km")
+                }
+            }
+
+            GlassCard {
+                OutlinedButton(
+                    modifier = Modifier.fillMaxWidth(),
+                    onClick = onBack
+                ) {
+                    Text("⬅ Volver")
+                }
+            }
+        }
     }
 }
 
 /* =========================
-   EXPORT CSV
+   EXPORT + SHARE CSV
    ========================= */
 
-private fun exportHistory(context: Context, history: String) {
-    if (history.isBlank()) return
+private fun exportAndShareHistory(context: Context, history: String): Boolean {
+    if (history.isBlank()) return false
+
     val file = File(context.filesDir, "historial_gasolina.csv")
     file.writeText("Fecha,Km,Consumo\n" + history.replace(" • ", ","))
+
+    val uri: Uri = FileProvider.getUriForFile(
+        context,
+        "${context.packageName}.fileprovider",
+        file
+    )
+
+    val intent = Intent(Intent.ACTION_SEND).apply {
+        type = "text/csv"
+        putExtra(Intent.EXTRA_STREAM, uri)
+        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+    }
+
+    context.startActivity(Intent.createChooser(intent, "Compartir historial CSV"))
+    return true
 }
