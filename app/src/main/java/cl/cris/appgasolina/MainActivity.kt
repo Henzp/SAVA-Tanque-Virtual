@@ -1,3 +1,8 @@
+@file:Suppress(
+    "ObsoleteSdkInt",
+    "AssignedValueIsNeverRead"
+)
+
 package cl.cris.appgasolina
 
 import android.Manifest
@@ -6,8 +11,11 @@ import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.media.MediaScannerConnection
 import android.net.Uri
+import android.os.Build
 import android.os.Bundle
+import android.os.Environment
 import android.os.Looper
 import android.provider.MediaStore
 import android.widget.Toast
@@ -36,6 +44,7 @@ import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
+import androidx.core.content.edit
 import cl.cris.appgasolina.ui.theme.AppGasolinaTheme
 import com.google.android.gms.location.*
 import kotlinx.coroutines.launch
@@ -58,6 +67,15 @@ private fun hasLocationPermission(context: Context): Boolean =
     ContextCompat.checkSelfPermission(
         context,
         Manifest.permission.ACCESS_FINE_LOCATION
+    ) == PackageManager.PERMISSION_GRANTED
+
+private fun needsLegacyWritePermission(): Boolean =
+    Build.VERSION.SDK_INT < Build.VERSION_CODES.Q // API 28 o menor
+
+private fun hasLegacyWritePermission(context: Context): Boolean =
+    ContextCompat.checkSelfPermission(
+        context,
+        Manifest.permission.WRITE_EXTERNAL_STORAGE
     ) == PackageManager.PERMISSION_GRANTED
 
 private fun distanceKm(
@@ -137,9 +155,7 @@ fun Dashboard(onOpenSettings: () -> Unit) {
     var tankCapacity by remember { mutableFloatStateOf(prefs.getFloat("tankCapacity", 47f)) }
     var litersRemaining by remember { mutableFloatStateOf(prefs.getFloat("litersRemaining", 0f)) }
     var totalKm by remember { mutableDoubleStateOf(prefs.getFloat("totalKm", 0f).toDouble()) }
-    var totalUsedLiters by remember {
-        mutableDoubleStateOf(prefs.getFloat("totalUsedLiters", 0f).toDouble())
-    }
+    var totalUsedLiters by remember { mutableDoubleStateOf(prefs.getFloat("totalUsedLiters", 0f).toDouble()) }
     var history by remember { mutableStateOf(prefs.getString("history", "") ?: "") }
 
     val avgConsumption = if (totalUsedLiters > 0) totalKm / totalUsedLiters else 0.0
@@ -151,8 +167,7 @@ fun Dashboard(onOpenSettings: () -> Unit) {
     var tripLitersStart by remember { mutableFloatStateOf(0f) }
     var litersInput by remember { mutableStateOf("") }
 
-    val percentRaw =
-        if (tankCapacity > 0f) litersRemaining / tankCapacity else 0f
+    val percentRaw = if (tankCapacity > 0f) litersRemaining / tankCapacity else 0f
 
     val percentAnim by animateFloatAsState(
         targetValue = percentRaw.coerceIn(0f, 1f),
@@ -180,9 +195,17 @@ fun Dashboard(onOpenSettings: () -> Unit) {
     var lastLng by remember { mutableStateOf<Double?>(null) }
 
     var hasPerm by remember { mutableStateOf(hasLocationPermission(context)) }
-    val permLauncher = rememberLauncherForActivityResult(
+    val locationPermLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestPermission()
-    ) { hasPerm = it }
+    ) { granted ->
+        hasPerm = granted
+        scope.launch {
+            snackbarHostState.showSnackbar(
+                if (granted) "✅ Permiso de ubicación concedido"
+                else "⚠️ Sin permiso de ubicación, no se puede medir el viaje"
+            )
+        }
+    }
 
     val locationCallback = remember {
         object : LocationCallback() {
@@ -194,8 +217,7 @@ fun Dashboard(onOpenSettings: () -> Unit) {
                         if (d in 0.001..2.0) {
                             totalKm += d
                             val used = d / avgConsumption
-                            litersRemaining =
-                                (litersRemaining - used.toFloat()).coerceAtLeast(0f)
+                            litersRemaining = (litersRemaining - used.toFloat()).coerceAtLeast(0f)
                             totalUsedLiters += used
                         }
                     }
@@ -207,13 +229,13 @@ fun Dashboard(onOpenSettings: () -> Unit) {
     }
 
     LaunchedEffect(litersRemaining, totalKm, totalUsedLiters, history, tankCapacity) {
-        prefs.edit()
-            .putFloat("tankCapacity", tankCapacity)
-            .putFloat("litersRemaining", litersRemaining)
-            .putFloat("totalKm", totalKm.toFloat())
-            .putFloat("totalUsedLiters", totalUsedLiters.toFloat())
-            .putString("history", history)
-            .apply()
+        prefs.edit {
+            putFloat("tankCapacity", tankCapacity)
+            putFloat("litersRemaining", litersRemaining)
+            putFloat("totalKm", totalKm.toFloat())
+            putFloat("totalUsedLiters", totalUsedLiters.toFloat())
+            putString("history", history)
+        }
     }
 
     val tripConsumptions = history.lines().mapNotNull {
@@ -262,6 +284,16 @@ fun Dashboard(onOpenSettings: () -> Unit) {
                         }
                         IconButton(onClick = onOpenSettings) { Text("⚙") }
                     }
+
+                    if (!hasPerm) {
+                        Spacer(Modifier.height(10.dp))
+                        Button(
+                            modifier = Modifier.fillMaxWidth(),
+                            onClick = { locationPermLauncher.launch(Manifest.permission.ACCESS_FINE_LOCATION) }
+                        ) {
+                            Text("📍 Dar permiso de ubicación")
+                        }
+                    }
                 }
 
                 /* ===== ESTADO DEL TANQUE ===== */
@@ -271,7 +303,7 @@ fun Dashboard(onOpenSettings: () -> Unit) {
                     Spacer(Modifier.height(10.dp))
 
                     LinearProgressIndicator(
-                        progress = percentAnim,
+                        progress = { percentAnim },
                         modifier = Modifier
                             .fillMaxWidth()
                             .height(12.dp),
@@ -300,13 +332,11 @@ fun Dashboard(onOpenSettings: () -> Unit) {
 
                     if (percentRaw <= 0.2f) {
                         Spacer(Modifier.height(6.dp))
-                        Text(
-                            "⚠️ Nivel bajo de combustible",
-                            color = Color(0xFFD32F2F)
-                        )
+                        Text("⚠️ Nivel bajo de combustible", color = Color(0xFFD32F2F))
                     }
                 }
 
+                /* ===== CARGAR BENCINA ===== */
                 GlassCard {
                     OutlinedTextField(
                         value = litersInput,
@@ -323,17 +353,19 @@ fun Dashboard(onOpenSettings: () -> Unit) {
                         onClick = {
                             val v = litersInput.replace(",", ".").toFloatOrNull()
                             if (v != null && v > 0f) {
-                                litersRemaining =
-                                    (litersRemaining + v).coerceAtMost(tankCapacity)
+                                litersRemaining = (litersRemaining + v).coerceAtMost(tankCapacity)
                                 litersInput = ""
                                 scope.launch {
                                     snackbarHostState.showSnackbar("⛽ Bencina cargada: $v L")
                                 }
+                            } else {
+                                scope.launch { snackbarHostState.showSnackbar("⚠️ Ingresa un número válido") }
                             }
                         }
                     ) { Text("Cargar bencina") }
                 }
 
+                /* ===== VIAJE ===== */
                 GlassCard {
                     if (!tripActive) {
                         Button(
@@ -350,24 +382,15 @@ fun Dashboard(onOpenSettings: () -> Unit) {
                                     Priority.PRIORITY_HIGH_ACCURACY, 3000L
                                 ).setMinUpdateDistanceMeters(10f).build()
 
-                                startLocationUpdatesSafe(
-                                    context,
-                                    fusedClient,
-                                    req,
-                                    locationCallback
-                                )
+                                startLocationUpdatesSafe(context, fusedClient, req, locationCallback)
 
-                                scope.launch {
-                                    snackbarHostState.showSnackbar("▶️ Viaje iniciado")
-                                }
+                                scope.launch { snackbarHostState.showSnackbar("▶️ Viaje iniciado") }
                             }
                         ) { Text("▶ Iniciar viaje") }
                     } else {
                         Button(
                             modifier = Modifier.fillMaxWidth(),
-                            colors = ButtonDefaults.buttonColors(
-                                containerColor = MaterialTheme.colorScheme.error
-                            ),
+                            colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error),
                             onClick = {
                                 fusedClient.removeLocationUpdates(locationCallback)
 
@@ -376,36 +399,28 @@ fun Dashboard(onOpenSettings: () -> Unit) {
 
                                 if (kmTrip >= MIN_TRIP_KM && usedLiters > 0) {
                                     val cons = kmTrip / usedLiters
-                                    val date =
-                                        SimpleDateFormat(
-                                            "dd/MM HH:mm",
-                                            Locale.getDefault()
-                                        ).format(Date())
-                                    history +=
-                                        "\n$date • ${"%.1f".format(kmTrip)} km • ${"%.2f".format(cons)} km/L"
+                                    val date = SimpleDateFormat("dd/MM HH:mm", Locale.getDefault()).format(Date())
+                                    history += "\n$date • ${"%.1f".format(kmTrip)} km • ${"%.2f".format(cons)} km/L"
 
-                                    scope.launch {
-                                        snackbarHostState.showSnackbar("✅ Viaje guardado")
-                                    }
+                                    scope.launch { snackbarHostState.showSnackbar("✅ Viaje guardado") }
                                 } else {
                                     scope.launch {
-                                        snackbarHostState.showSnackbar(
-                                            "⚠️ Viaje demasiado corto (mínimo ${MIN_TRIP_KM} km)"
-                                        )
+                                        snackbarHostState.showSnackbar("⚠️ Viaje demasiado corto (mínimo $MIN_TRIP_KM km)")
                                     }
                                 }
-
                                 tripActive = false
                             }
                         ) { Text("⏹ Finalizar viaje") }
                     }
                 }
 
+                /* ===== GRÁFICO ===== */
                 GlassCard {
                     Text("Gráfico por viaje")
                     ConsumptionChart(tripConsumptions)
                 }
 
+                /* ===== HISTORIAL ===== */
                 GlassCard {
                     Text("Historial")
                     if (history.isBlank()) Text("Sin viajes")
@@ -457,10 +472,7 @@ fun ConsumptionChart(values: List<Double>) {
         drawPath(
             path = areaPath,
             brush = Brush.verticalGradient(
-                listOf(
-                    Color(0xFFE53935).copy(alpha = 0.35f),
-                    Color.Transparent
-                )
+                listOf(Color(0xFFE53935).copy(alpha = 0.35f), Color.Transparent)
             )
         )
 
@@ -481,9 +493,7 @@ fun ConsumptionChart(values: List<Double>) {
         }
 
         // Línea promedio punteada
-        val avgY =
-            size.height - (((avg - min) / range) * size.height).toFloat()
-
+        val avgY = size.height - (((avg - min) / range) * size.height).toFloat()
         drawLine(
             color = Color.Gray,
             start = Offset(0f, avgY),
@@ -519,6 +529,17 @@ fun SettingsScreen(onBack: () -> Unit) {
     val context = LocalContext.current
     val prefs = context.getSharedPreferences("app_gasolina_prefs", Context.MODE_PRIVATE)
 
+    val legacyWriteLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        Toast.makeText(
+            context,
+            if (granted) "✅ Permiso concedido para guardar en Descargas"
+            else "⚠️ Sin permiso no se puede guardar en Descargas (Android antiguo)",
+            Toast.LENGTH_SHORT
+        ).show()
+    }
+
     Box(Modifier.fillMaxSize()) {
 
         Image(
@@ -545,14 +566,19 @@ fun SettingsScreen(onBack: () -> Unit) {
                 Text("⚙ Ajustes", style = MaterialTheme.typography.headlineLarge)
             }
 
-            /* ===== NUEVO: EXPORTAR A DOWNLOADS ===== */
+            /* ===== EXPORTAR A DOWNLOADS ===== */
             GlassCard {
                 Button(
                     modifier = Modifier.fillMaxWidth(),
                     onClick = {
                         val history = prefs.getString("history", "") ?: ""
-                        val ok = exportHistoryToDownloads(context, history)
 
+                        if (needsLegacyWritePermission() && !hasLegacyWritePermission(context)) {
+                            legacyWriteLauncher.launch(Manifest.permission.WRITE_EXTERNAL_STORAGE)
+                            return@Button
+                        }
+
+                        val ok = exportHistoryToDownloads(context, history)
                         Toast.makeText(
                             context,
                             if (ok) "📥 Historial guardado en Descargas"
@@ -565,7 +591,7 @@ fun SettingsScreen(onBack: () -> Unit) {
                 }
             }
 
-            /* ===== EXISTENTE: EXPORTAR + COMPARTIR ===== */
+            /* ===== EXPORTAR + COMPARTIR ===== */
             GlassCard {
                 Button(
                     modifier = Modifier.fillMaxWidth(),
@@ -585,14 +611,13 @@ fun SettingsScreen(onBack: () -> Unit) {
                 }
             }
 
+            /* ===== BORRAR ===== */
             GlassCard {
                 Button(
                     modifier = Modifier.fillMaxWidth(),
-                    colors = ButtonDefaults.buttonColors(
-                        containerColor = MaterialTheme.colorScheme.error
-                    ),
+                    colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error),
                     onClick = {
-                        prefs.edit().clear().apply()
+                        prefs.edit { clear() }
                         onBack()
                     }
                 ) {
@@ -613,37 +638,48 @@ fun SettingsScreen(onBack: () -> Unit) {
 }
 
 /* =========================
-   EXPORT CSV A DOWNLOADS (API 26+ FIX)
+   EXPORT CSV A DOWNLOADS (API 26+)
    ========================= */
 
+@SuppressLint("InlinedApi")
 private fun exportHistoryToDownloads(context: Context, history: String): Boolean {
     if (history.isBlank()) return false
 
     val date = SimpleDateFormat("yyyyMMdd_HHmm", Locale.getDefault()).format(Date())
     val fileName = "SAVA_historial_$date.csv"
+    val csvText = "Fecha,Km,Consumo\n" + history.replace(" • ", ",")
 
-    val resolver = context.contentResolver
+    return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+        // Android 10+ (API 29+): MediaStore con RELATIVE_PATH (Descargas)
+        val resolver = context.contentResolver
+        val values = ContentValues().apply {
+            put(MediaStore.MediaColumns.DISPLAY_NAME, fileName)
+            put(MediaStore.MediaColumns.MIME_TYPE, "text/csv")
+            put(MediaStore.MediaColumns.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS)
+        }
 
-    val values = ContentValues().apply {
-        put(MediaStore.MediaColumns.DISPLAY_NAME, fileName)
-        put(MediaStore.MediaColumns.MIME_TYPE, "text/csv")
+        val uri = resolver.insert(MediaStore.Files.getContentUri("external"), values) ?: return false
+
+        resolver.openOutputStream(uri)?.use { out ->
+            out.write(csvText.toByteArray())
+        } ?: return false
+
+        true
+    } else {
+        // Android 9 o menor (API 28-): escribir directo en carpeta Descargas
+        val downloadsDir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
+        if (!downloadsDir.exists()) downloadsDir.mkdirs()
+
+        val file = File(downloadsDir, fileName)
+        file.writeText(csvText)
+
+        MediaScannerConnection.scanFile(context, arrayOf(file.absolutePath), arrayOf("text/csv"), null)
+        true
     }
-
-    val uri = resolver.insert(
-        MediaStore.Downloads.EXTERNAL_CONTENT_URI,
-        values
-    ) ?: return false
-
-    resolver.openOutputStream(uri)?.use { out ->
-        out.write("Fecha,Km,Consumo\n".toByteArray())
-        out.write(history.replace(" • ", ",").toByteArray())
-    } ?: return false
-
-    return true
 }
 
 /* =========================
-   EXPORT + SHARE CSV (EXISTENTE)
+   EXPORT + SHARE CSV
    ========================= */
 
 private fun exportAndShareHistory(context: Context, history: String): Boolean {
