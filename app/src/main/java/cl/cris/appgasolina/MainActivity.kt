@@ -2,12 +2,14 @@ package cl.cris.appgasolina
 
 import android.Manifest
 import android.annotation.SuppressLint
+import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Bundle
 import android.os.Looper
+import android.provider.MediaStore
 import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -543,6 +545,27 @@ fun SettingsScreen(onBack: () -> Unit) {
                 Text("⚙ Ajustes", style = MaterialTheme.typography.headlineLarge)
             }
 
+            /* ===== NUEVO: EXPORTAR A DOWNLOADS ===== */
+            GlassCard {
+                Button(
+                    modifier = Modifier.fillMaxWidth(),
+                    onClick = {
+                        val history = prefs.getString("history", "") ?: ""
+                        val ok = exportHistoryToDownloads(context, history)
+
+                        Toast.makeText(
+                            context,
+                            if (ok) "📥 Historial guardado en Descargas"
+                            else "⚠️ No hay historial para exportar",
+                            Toast.LENGTH_SHORT
+                        ).show()
+                    }
+                ) {
+                    Text("📥 Exportar historial a Descargas")
+                }
+            }
+
+            /* ===== EXISTENTE: EXPORTAR + COMPARTIR ===== */
             GlassCard {
                 Button(
                     modifier = Modifier.fillMaxWidth(),
@@ -590,7 +613,37 @@ fun SettingsScreen(onBack: () -> Unit) {
 }
 
 /* =========================
-   EXPORT + SHARE CSV
+   EXPORT CSV A DOWNLOADS (API 26+ FIX)
+   ========================= */
+
+private fun exportHistoryToDownloads(context: Context, history: String): Boolean {
+    if (history.isBlank()) return false
+
+    val date = SimpleDateFormat("yyyyMMdd_HHmm", Locale.getDefault()).format(Date())
+    val fileName = "SAVA_historial_$date.csv"
+
+    val resolver = context.contentResolver
+
+    val values = ContentValues().apply {
+        put(MediaStore.MediaColumns.DISPLAY_NAME, fileName)
+        put(MediaStore.MediaColumns.MIME_TYPE, "text/csv")
+    }
+
+    val uri = resolver.insert(
+        MediaStore.Downloads.EXTERNAL_CONTENT_URI,
+        values
+    ) ?: return false
+
+    resolver.openOutputStream(uri)?.use { out ->
+        out.write("Fecha,Km,Consumo\n".toByteArray())
+        out.write(history.replace(" • ", ",").toByteArray())
+    } ?: return false
+
+    return true
+}
+
+/* =========================
+   EXPORT + SHARE CSV (EXISTENTE)
    ========================= */
 
 private fun exportAndShareHistory(context: Context, history: String): Boolean {
